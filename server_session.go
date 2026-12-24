@@ -1193,9 +1193,12 @@ func (ss *ServerSession) handleRequestInner(sc *ServerConn, req *base.Request) (
 					ss.setuppedTransport = nil
 					ss.propsMutex.Unlock()
 
-					return &base.Response{
-						StatusCode: base.StatusBadRequest,
-					}, err
+					status := base.StatusBadRequest
+					if _, ok := err.(liberrors.ErrServerMulticastIPUnavailable); ok {
+						status = base.StatusServiceUnavailable
+					}
+
+					return &base.Response{StatusCode: status}, err
 				}
 			}
 

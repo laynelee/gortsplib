@@ -3294,3 +3294,105 @@ func TestServerPlayMulticastSameIPReaders(t *testing.T) {
 	sendFeedback()
 	requireSignal(t, chB, "reader B stopped receiving RTCP after reader A left")
 }
+
+func TestServerPlayMulticastIPReservations(t *testing.T) {
+	for _, ca := range []struct {
+		name        string
+		firstPorts  [2]int
+		secondPorts [2]int
+		setupError  string
+	}{
+		{
+			name:       "pool exhaustion",
+			setupError: "multicast IP range is exhausted",
+		},
+		{
+			name:       "explicit then automatic",
+			firstPorts: [2]int{18000, 18001},
+			setupError: "multicast IP range is exhausted",
+		},
+		{
+			name:        "automatic then explicit on different ports",
+			secondPorts: [2]int{18002, 18003},
+			setupError:  "multicast IP is already in use",
+		},
+	} {
+		t.Run(ca.name, func(t *testing.T) {
+			streams := make(map[string]*gortsplib.ServerStream)
+			streamsReady := make(chan struct{})
+			connErrors := make(chan error, 3)
+			s := &gortsplib.Server{
+				RTSPAddress:       "127.0.0.1:0",
+				MulticastIPRange:  "239.255.0.1/32",
+				MulticastRTPPort:  18000,
+				MulticastRTCPPort: 18001,
+				Handler: &testServerHandler{
+					onSetup: func(ctx *gortsplib.ServerHandlerOnSetupCtx) (*base.Response, *gortsplib.ServerStream, error) {
+						<-streamsReady
+						return &base.Response{StatusCode: base.StatusOK}, streams[ctx.Path], nil
+					},
+					onConnClose: func(ctx *gortsplib.ServerHandlerOnConnCloseCtx) {
+						connErrors <- ctx.Error
+					},
+				},
+			}
+			require.NoError(t, s.Start())
+			t.Cleanup(s.Close)
+
+			for path, ports := range map[string][2]int{"/first": ca.firstPorts, "/second": ca.secondPorts} {
+				stream := &gortsplib.ServerStream{
+					Server: s,
+					Desc:   &description.Session{Medias: []*description.Media{testH264Media}},
+				}
+				if ports != [2]int{} {
+					stream.MulticastParams = map[*description.Media]gortsplib.StreamMediaMulticastParams{
+						testH264Media: {IP: net.ParseIP("239.255.0.1"), RTPPort: ports[0], RTCPPort: ports[1]},
+					}
+				}
+				require.NoError(t, stream.Initialize())
+				t.Cleanup(stream.Close)
+				streams[path] = stream
+			}
+			close(streamsReady)
+
+			addr := s.NetListener().Addr().String()
+			dial := func() *conn.Conn {
+				nconn, err := net.DialTimeout("tcp", addr, time.Second)
+				require.NoError(t, err)
+				t.Cleanup(func() { nconn.Close() })
+				require.NoError(t, nconn.SetDeadline(time.Now().Add(5*time.Second)))
+				return conn.NewConn(bufio.NewReader(nconn), nconn)
+			}
+			transport := &headers.Transport{
+				Protocol: headers.TransportProtocolUDP,
+				Delivery: new(headers.TransportDeliveryMulticast),
+			}
+			firstURL := "rtsp://" + addr + "/first/trackID=0"
+			secondURL := "rtsp://" + addr + "/second/trackID=0"
+			_, th := doSetup(t, dial(), firstURL, transport, "")
+			require.Equal(t, "239.255.0.1", *th.Destination2)
+
+			res, err := writeReqReadRes(dial(), base.Request{
+				Method: base.Setup,
+				URL:    mustParseURL(secondURL),
+				Header: base.Header{
+					"CSeq":      base.HeaderValue{"1"},
+					"Transport": transport.Marshal(),
+				},
+			})
+			require.NoError(t, err)
+			require.Equal(t, base.StatusServiceUnavailable, res.StatusCode)
+			select {
+			case err = <-connErrors:
+				require.EqualError(t, err, ca.setupError)
+			case <-time.After(time.Second):
+				t.Fatal("missing connection error")
+			}
+
+			streams["/first"].Close()
+
+			_, th = doSetup(t, dial(), secondURL, transport, "")
+			require.Equal(t, "239.255.0.1", *th.Destination2)
+		})
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
@@ -49,8 +50,14 @@ type serverFindOrCreateSessionReq struct {
 	res    chan serverFindOrCreateSessionRes
 }
 
-type serverTakeMulticastIPReq struct {
-	res chan net.IP
+type serverAcquireMulticastIPRes struct {
+	ip  net.IP
+	err error
+}
+
+type serverAcquireMulticastIPReq struct {
+	ip  net.IP
+	res chan serverAcquireMulticastIPRes
 }
 
 // Server is a RTSP server.
@@ -152,6 +159,7 @@ type Server struct {
 	wg              sync.WaitGroup
 	multicastNet    *net.IPNet
 	multicastNextIP net.IP
+	multicastInUse  map[netip.Addr]struct{}
 	tcpListener     *serverTCPListener
 	udpRTPListener  *serverUDPListener
 	udpRTCPListener *serverUDPListener
@@ -167,7 +175,8 @@ type Server struct {
 	chHandleHTTPChannel   chan *ServerConn
 	chFindOrCreateSession chan serverFindOrCreateSessionReq
 	chCloseSession        chan *ServerSession
-	chTakeMulticastIP     chan serverTakeMulticastIPReq
+	chAcquireMulticastIP  chan serverAcquireMulticastIPReq
+	chReleaseMulticastIP  chan net.IP
 }
 
 // Start starts the server.
@@ -339,6 +348,7 @@ func (s *Server) Start() error {
 		}
 
 		s.multicastNextIP = s.multicastNet.IP
+		s.multicastInUse = make(map[netip.Addr]struct{})
 	}
 
 	s.conns = make(map[*ServerConn]struct{})
@@ -349,7 +359,8 @@ func (s *Server) Start() error {
 	s.chHandleHTTPChannel = make(chan *ServerConn)
 	s.chFindOrCreateSession = make(chan serverFindOrCreateSessionReq)
 	s.chCloseSession = make(chan *ServerSession)
-	s.chTakeMulticastIP = make(chan serverTakeMulticastIPReq)
+	s.chAcquireMulticastIP = make(chan serverAcquireMulticastIPReq)
+	s.chReleaseMulticastIP = make(chan net.IP)
 
 	s.tcpListener = &serverTCPListener{s: s}
 	err := s.tcpListener.initialize()
@@ -503,14 +514,13 @@ func (s *Server) runInner() error {
 			delete(s.sessions, ss.secretID)
 			ss.Close()
 
-		case req := <-s.chTakeMulticastIP:
-			ip32 := binary.BigEndian.Uint32(s.multicastNextIP)
-			mask := binary.BigEndian.Uint32(s.multicastNet.Mask)
-			ip32 = (ip32 & mask) | ((ip32 + 1) & ^mask)
-			ip := make(net.IP, 4)
-			binary.BigEndian.PutUint32(ip, ip32)
-			s.multicastNextIP = ip
-			req.res <- ip
+		case req := <-s.chAcquireMulticastIP:
+			ip, err := s.doAcquireMulticastIP(req.ip)
+			req.res <- serverAcquireMulticastIPRes{ip: ip, err: err}
+
+		case ip := <-s.chReleaseMulticastIP:
+			addr, _ := netip.AddrFromSlice(ip)
+			delete(s.multicastInUse, addr)
 
 		case <-s.ctx.Done():
 			return liberrors.ErrServerTerminated{}
@@ -541,14 +551,55 @@ func (s *Server) findOtherHTTPChannel(sc *ServerConn) *ServerConn {
 	return nil
 }
 
-func (s *Server) takeMulticastIP() (net.IP, error) {
-	res := make(chan net.IP)
+func (s *Server) doAcquireMulticastIP(ip net.IP) (net.IP, error) {
+	if ip != nil {
+		addr, _ := netip.AddrFromSlice(ip)
+		addr = addr.Unmap()
+		if _, inUse := s.multicastInUse[addr]; inUse {
+			return nil, liberrors.ErrServerMulticastIPUnavailable("multicast IP is already in use")
+		}
+		s.multicastInUse[addr] = struct{}{}
+		return addr.AsSlice(), nil
+	}
+
+	start := binary.BigEndian.Uint32(s.multicastNextIP)
+	mask := binary.BigEndian.Uint32(s.multicastNet.Mask)
+	ip32 := start
+	var candidate [net.IPv4len]byte
+
+	for {
+		ip32 = (ip32 & mask) | ((ip32 + 1) & ^mask)
+		binary.BigEndian.PutUint32(candidate[:], ip32)
+
+		addr := netip.AddrFrom4(candidate)
+		if _, inUse := s.multicastInUse[addr]; !inUse {
+			s.multicastNextIP = candidate[:]
+			s.multicastInUse[addr] = struct{}{}
+			return s.multicastNextIP, nil
+		}
+
+		if ip32 == start {
+			return nil, liberrors.ErrServerMulticastIPUnavailable("multicast IP range is exhausted")
+		}
+	}
+}
+
+func (s *Server) acquireMulticastIP(ip net.IP) (net.IP, error) {
+	res := make(chan serverAcquireMulticastIPRes)
 	select {
-	case s.chTakeMulticastIP <- serverTakeMulticastIPReq{res: res}:
-		return <-res, nil
+	case s.chAcquireMulticastIP <- serverAcquireMulticastIPReq{ip: ip, res: res}:
+		ret := <-res
+		return ret.ip, ret.err
 
 	case <-s.ctx.Done():
 		return nil, liberrors.ErrServerTerminated{}
+	}
+}
+
+func (s *Server) releaseMulticastIP(ip net.IP) {
+	select {
+	case s.chReleaseMulticastIP <- ip:
+	case <-s.ctx.Done():
 	}
 }
 
