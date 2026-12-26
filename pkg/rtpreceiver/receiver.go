@@ -33,6 +33,12 @@ type Receiver struct {
 	// It defaults to 64.
 	BufferSize int
 
+	// Maximum time to wait for a missing packet, counted from the arrival of
+	// the first packet that is held back because of it. It is checked when a
+	// packet arrives.
+	// When zero, packets are held back until the buffer is full.
+	MaxReorderDelay time.Duration
+
 	// Period of RTCP receiver reports.
 	Period time.Duration
 
@@ -48,6 +54,8 @@ type Receiver struct {
 	firstRTPPacketReceived     bool
 	timeInitialized            bool
 	buffer                     []*rtp.Packet
+	bufferCount                int
+	bufferTime                 time.Time
 	absPos                     uint16
 	negativeCount              int
 	sequenceNumberCycles       uint16
@@ -217,7 +225,7 @@ func (rr *Receiver) ProcessPacket2(
 	var lost uint64
 
 	if rr.UnrealiableTransport {
-		pkts, lost = rr.reorder(pkt)
+		pkts, lost = rr.reorder(pkt, system)
 	} else {
 		pkts = []*rtp.Packet{pkt}
 		lost = uint64(pkt.SequenceNumber - rr.lastSequenceNumber - 1)
@@ -258,7 +266,24 @@ func (rr *Receiver) ProcessPacket2(
 	return pkts, lost
 }
 
-func (rr *Receiver) reorder(pkt *rtp.Packet) ([]*rtp.Packet, uint64) {
+// flush returns all packets in the buffer and clears it.
+func (rr *Receiver) flush() []*rtp.Packet {
+	ret := make([]*rtp.Packet, 0, rr.bufferCount+1)
+
+	for i := uint16(0); i < uint16(len(rr.buffer)); i++ {
+		p := (rr.absPos + i) & (uint16(len(rr.buffer)) - 1)
+		if rr.buffer[p] != nil {
+			ret = append(ret, rr.buffer[p])
+			rr.buffer[p] = nil
+		}
+	}
+
+	rr.bufferCount = 0
+
+	return ret
+}
+
+func (rr *Receiver) reorder(pkt *rtp.Packet, system time.Time) ([]*rtp.Packet, uint64) {
 	relPos := int16(pkt.SequenceNumber - rr.lastSequenceNumber - 1)
 
 	// packet is a duplicate or has been sent
@@ -272,10 +297,7 @@ func (rr *Receiver) reorder(pkt *rtp.Packet) ([]*rtp.Packet, uint64) {
 			rr.negativeCount = 0
 
 			// clear buffer
-			for i := uint16(0); i < uint16(len(rr.buffer)); i++ {
-				p := (rr.absPos + i) & (uint16(len(rr.buffer)) - 1)
-				rr.buffer[p] = nil
-			}
+			rr.flush()
 
 			// reset position.
 			return []*rtp.Packet{pkt}, 0
@@ -289,28 +311,8 @@ func (rr *Receiver) reorder(pkt *rtp.Packet) ([]*rtp.Packet, uint64) {
 	// there's a missing packet and buffer is full.
 	// return entire buffer and clear it.
 	if relPos >= int16(len(rr.buffer)) {
-		n := 1
-		for i := uint16(0); i < uint16(len(rr.buffer)); i++ {
-			p := (rr.absPos + i) & (uint16(len(rr.buffer)) - 1)
-			if rr.buffer[p] != nil {
-				n++
-			}
-		}
-
-		ret := make([]*rtp.Packet, n)
-		pos := 0
-
-		for i := uint16(0); i < uint16(len(rr.buffer)); i++ {
-			p := (rr.absPos + i) & (uint16(len(rr.buffer)) - 1)
-			if rr.buffer[p] != nil {
-				ret[pos], rr.buffer[p] = rr.buffer[p], nil
-				pos++
-			}
-		}
-
-		ret[pos] = pkt
-
-		return ret, uint64(int(relPos) - n + 1)
+		ret := append(rr.flush(), pkt)
+		return ret, uint64(int(relPos) - len(ret) + 1)
 	}
 
 	// there's a missing packet
@@ -324,6 +326,19 @@ func (rr *Receiver) reorder(pkt *rtp.Packet) ([]*rtp.Packet, uint64) {
 
 		// put current packet in buffer
 		rr.buffer[p] = pkt
+		rr.bufferCount++
+		if rr.bufferCount == 1 {
+			rr.bufferTime = system
+		}
+
+		// the missing packet has been waited for long enough.
+		// return entire buffer and clear it.
+		if rr.MaxReorderDelay != 0 && system.Sub(rr.bufferTime) >= rr.MaxReorderDelay {
+			ret := rr.flush()
+			span := ret[len(ret)-1].SequenceNumber - rr.lastSequenceNumber
+			return ret, uint64(int(span) - len(ret))
+		}
+
 		return nil, 0
 	}
 
@@ -349,6 +364,10 @@ func (rr *Receiver) reorder(pkt *rtp.Packet) ([]*rtp.Packet, uint64) {
 		rr.absPos++
 		rr.absPos &= (uint16(len(rr.buffer)) - 1)
 	}
+
+	// if there's another missing packet, start waiting for it.
+	rr.bufferCount -= int(n) - 1
+	rr.bufferTime = system
 
 	return ret, 0
 }

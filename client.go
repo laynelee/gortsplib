@@ -547,6 +547,12 @@ type Client struct {
 	// Range of ports used as source port in outbound UDP packets.
 	// It defaults to [10000, 65535].
 	UDPSourcePortRange [2]uint16
+	// Maximum time to wait for a missing RTP packet, when reading with UDP,
+	// before giving up on it and returning the packets that follow it.
+	// Without it, they are held back until there are 64 of them, that is
+	// seconds in case of audio or of low-bitrate video.
+	// It defaults to zero (no maximum).
+	MaxReorderDelay time.Duration
 	// authentication methods that the client is allowed to use.
 	// It defaults to all methods.
 	AllowedAuthMethods []auth.Method

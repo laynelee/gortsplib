@@ -1017,6 +1017,85 @@ func TestUnrealiableBufferFull(t *testing.T) {
 	}, stats)
 }
 
+func TestUnrealiableMaxReorderDelay(t *testing.T) {
+	type step struct {
+		seq  uint16
+		ms   int
+		out  []uint16
+		lost uint64
+	}
+
+	for _, ca := range []struct {
+		name  string
+		steps []step
+	}{
+		{"lost", []step{
+			{65534, 0, []uint16{65534}, 0},
+			{0, 20, nil, 0},
+			{1, 40, nil, 0},
+			{2, 50, []uint16{0, 1, 2}, 1},
+			{3, 60, []uint16{3}, 0},
+		}},
+		{"reordered", []step{
+			{100, 0, []uint16{100}, 0},
+			{103, 1, nil, 0},
+			{102, 2, nil, 0},
+			{101, 30, []uint16{101, 102, 103}, 0},
+			{104, 60, []uint16{104}, 0},
+		}},
+		{"lost while others are reordered", []step{
+			{100, 0, []uint16{100}, 0},
+			{104, 1, nil, 0},
+			{102, 31, []uint16{102, 104}, 2},
+			{103, 32, nil, 0},
+			{105, 33, []uint16{105}, 0},
+		}},
+		{"another one is missing", []step{
+			{100, 0, []uint16{100}, 0},
+			{102, 1, nil, 0},
+			{104, 2, nil, 0},
+			{101, 25, []uint16{101, 102}, 0},
+			{105, 50, nil, 0},
+			{106, 55, []uint16{104, 105, 106}, 1},
+		}},
+		{"buffer full", []step{
+			{100, 0, []uint16{100}, 0},
+			{102, 1, nil, 0},
+			{109, 2, []uint16{102, 109}, 7},
+			{110, 3, []uint16{110}, 0},
+		}},
+	} {
+		t.Run(ca.name, func(t *testing.T) {
+			rr := &rtpreceiver.Receiver{
+				ClockRate:            90000,
+				LocalSSRC:            0x65f83afb,
+				UnrealiableTransport: true,
+				BufferSize:           8,
+				MaxReorderDelay:      30 * time.Millisecond,
+				Period:               time.Hour,
+			}
+			err := rr.Initialize()
+			require.NoError(t, err)
+			defer rr.Close()
+
+			start := time.Date(2008, 0o5, 20, 22, 15, 20, 0, time.UTC)
+
+			for _, st := range ca.steps {
+				pkts, lost := rr.ProcessPacket2(
+					&rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: st.seq}},
+					start.Add(time.Duration(st.ms)*time.Millisecond), true)
+
+				var out []uint16
+				for _, pkt := range pkts {
+					out = append(out, pkt.SequenceNumber)
+				}
+				require.Equal(t, st.out, out, "packet %d", st.seq)
+				require.Equal(t, st.lost, lost, "packet %d", st.seq)
+			}
+		})
+	}
+}
+
 func TestUnrealiableReset(t *testing.T) {
 	rtcpGenerated := make(chan struct{})
 

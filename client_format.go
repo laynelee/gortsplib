@@ -52,6 +52,7 @@ func (cf *clientFormat) initialize() {
 			ClockRate:            cf.format.ClockRate(),
 			LocalSSRC:            cf.localSSRC,
 			UnrealiableTransport: (cf.cm.udpRTPListener != nil),
+			MaxReorderDelay:      cf.cm.c.MaxReorderDelay,
 			Period:               cf.cm.c.ReceiverReportPeriod,
 			TimeNow:              cf.cm.c.TimeNow,
 			WritePacketRTCP: func(pkt rtcp.Packet) {
