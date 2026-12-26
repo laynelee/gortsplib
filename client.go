@@ -547,6 +547,13 @@ type Client struct {
 	// Range of ports used as source port in outbound UDP packets.
 	// It defaults to [10000, 65535].
 	UDPSourcePortRange [2]uint16
+	// Size of the buffer for reordering the RTP packets of audio medias, when
+	// reading with UDP. After a lost packet, the next ones are held back until
+	// the buffer is full. Audio packets are few per second, so the default
+	// silences the audio for seconds.
+	// It must be a power of two.
+	// It defaults to 64.
+	AudioReorderBufferSize int
 	// authentication methods that the client is allowed to use.
 	// It defaults to all methods.
 	AllowedAuthMethods []auth.Method
@@ -687,6 +694,11 @@ func (c *Client) Start() error {
 	}
 	if c.UDPSourcePortRange == [2]uint16{0, 0} {
 		c.UDPSourcePortRange = [2]uint16{10000, 65535}
+	}
+	if c.AudioReorderBufferSize == 0 {
+		c.AudioReorderBufferSize = 64
+	} else if (c.AudioReorderBufferSize & (c.AudioReorderBufferSize - 1)) != 0 {
+		return fmt.Errorf("AudioReorderBufferSize must be a power of two")
 	}
 	if c.SenderReportPeriod == 0 {
 		c.SenderReportPeriod = 10 * time.Second

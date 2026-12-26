@@ -8,6 +8,7 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 
+	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/bluenviron/gortsplib/v5/pkg/liberrors"
 	"github.com/bluenviron/gortsplib/v5/pkg/rtpreceiver"
@@ -48,10 +49,16 @@ func (cf *clientFormat) initialize() {
 		}
 		cf.rtpSender.Initialize()
 	} else {
+		bufferSize := 0 // default
+		if cf.cm.media.Type == description.MediaTypeAudio {
+			bufferSize = cf.cm.c.AudioReorderBufferSize
+		}
+
 		cf.rtpReceiver = &rtpreceiver.Receiver{
 			ClockRate:            cf.format.ClockRate(),
 			LocalSSRC:            cf.localSSRC,
 			UnrealiableTransport: (cf.cm.udpRTPListener != nil),
+			BufferSize:           bufferSize,
 			Period:               cf.cm.c.ReceiverReportPeriod,
 			TimeNow:              cf.cm.c.TimeNow,
 			WritePacketRTCP: func(pkt rtcp.Packet) {

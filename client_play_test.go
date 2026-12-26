@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2515,6 +2516,102 @@ func TestClientPlayInvalidSource(t *testing.T) { //nolint:dupl
 	defer c.Close()
 
 	<-packetRecv
+}
+
+func TestClientPlayAudioReorderBufferSize(t *testing.T) {
+	for _, ca := range []struct {
+		name  string
+		size  int
+		audio []uint16
+	}{
+		{"default", 0, []uint16{100}},
+		{"2", 2, []uint16{100, 102, 103, 104, 105}},
+	} {
+		t.Run(ca.name, func(t *testing.T) {
+			video := testH264Media
+			audio := &description.Media{
+				Type:    description.MediaTypeAudio,
+				Formats: []format.Format{&format.G711{PayloadTyp: 8, SampleRate: 8000, ChannelCount: 1}},
+			}
+
+			var stream *gortsplib.ServerStream
+
+			s := &gortsplib.Server{
+				Handler: &testServerHandler{
+					onDescribe: func(*gortsplib.ServerHandlerOnDescribeCtx) (*base.Response, *gortsplib.ServerStream, error) {
+						return &base.Response{StatusCode: base.StatusOK}, stream, nil
+					},
+					onSetup: func(*gortsplib.ServerHandlerOnSetupCtx) (*base.Response, *gortsplib.ServerStream, error) {
+						return &base.Response{StatusCode: base.StatusOK}, stream, nil
+					},
+					onPlay: func(*gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
+						return &base.Response{StatusCode: base.StatusOK}, nil
+					},
+				},
+				RTSPAddress:    "localhost:8554",
+				UDPRTPAddress:  "127.0.0.1:8000",
+				UDPRTCPAddress: "127.0.0.1:8001",
+			}
+			err := s.Start()
+			require.NoError(t, err)
+			defer s.Close()
+
+			stream = &gortsplib.ServerStream{
+				Server: s,
+				Desc:   &description.Session{Medias: []*description.Media{video, audio}},
+			}
+			err = stream.Initialize()
+			require.NoError(t, err)
+			defer stream.Close()
+
+			var mutex sync.Mutex
+			recv := make(map[description.MediaType][]uint16)
+
+			c := gortsplib.Client{
+				Protocol:               new(gortsplib.ProtocolUDP),
+				AudioReorderBufferSize: ca.size,
+				OnPacketsLost:          func(uint64) {},
+			}
+
+			err = readAll(&c, "rtsp://localhost:8554/test", func(medi *description.Media, _ format.Format, pkt *rtp.Packet) {
+				mutex.Lock()
+				defer mutex.Unlock()
+				recv[medi.Type] = append(recv[medi.Type], pkt.SequenceNumber)
+			})
+			require.NoError(t, err)
+			defer c.Close()
+
+			// 101 is lost, 105 comes before 104.
+			for _, seq := range []uint16{100, 102, 103, 105, 104} {
+				for _, medi := range stream.Desc.Medias {
+					err = stream.WritePacketRTP(medi, &rtp.Packet{
+						Header: rtp.Header{
+							Version:        2,
+							PayloadType:    medi.Formats[0].PayloadType(),
+							SequenceNumber: seq,
+						},
+						Payload: []byte{1, 2, 3, 4},
+					})
+					require.NoError(t, err)
+				}
+			}
+
+			time.Sleep(500 * time.Millisecond)
+
+			mutex.Lock()
+			defer mutex.Unlock()
+			require.Equal(t, ca.audio, recv[description.MediaTypeAudio])
+			require.Equal(t, []uint16{100}, recv[description.MediaTypeVideo])
+		})
+	}
+}
+
+func TestClientPlayAudioReorderBufferSizeInvalid(t *testing.T) {
+	for _, size := range []int{-2, 3} {
+		c := gortsplib.Client{Scheme: "rtsp", Host: "localhost:8554", AudioReorderBufferSize: size}
+		err := c.Start()
+		require.EqualError(t, err, "AudioReorderBufferSize must be a power of two")
+	}
 }
 
 func TestClientPlayDecodeErrors(t *testing.T) {
