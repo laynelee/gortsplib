@@ -23,8 +23,10 @@ func (c *wsNetConn) Write(b []byte) (n int, err error) {
 	return c.w.Write(b)
 }
 
+// Close is called by the upgrader when the handshake fails.
+// The underlying connection is closed by ServerConn.
 func (c *wsNetConn) Close() error {
-	panic("unimplemented")
+	return nil
 }
 
 func (c *wsNetConn) LocalAddr() net.Addr {
